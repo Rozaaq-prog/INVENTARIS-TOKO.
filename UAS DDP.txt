@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""
+SISTEM MANAJEMEN INVENTARIS TOKO (aplikasi konsol, satu file)
+Jalankan : python inventaris_toko.py      (Python 3.8+, hanya pustaka standar)
+
+Catatan tentang Python:
+- Tidak ada do-while  -> disimulasikan: while True ... if not syarat: break
+- Tidak ada goto      -> disimulasikan: variabel LABEL + dispatcher while
+- Tidak ada tipe char -> char array disimulasikan dengan bytearray + '\\0'
+- int tidak terbatas  -> batas tipe primitif dicek secara eksplisit
+"""
+
+import ctypes
+import math
+import sys
+from array import array
+from decimal import Decimal, ROUND_HALF_UP
+
+# ===================== KONSTANTA =====================
+MAKS_BARANG = 20
+PANJANG_NAMA = 21          # 20 karakter + 1 terminator '\0'
+MINGGU = 4
+BATAS_STOK_RENDAH = 5
+
+UINT16_MAKS = (1 << 16) - 1       # 65.535       (stok & penjualan)
+INT32_MAKS = (1 << 31) - 1        # 2.147.483.647 (harga)
+KODE_MIN, KODE_MAKS = 100, 999
+
+# Flag status: satu bit untuk satu sifat
+F_TERSEDIA = 1 << 0        # 0001 (otomatis)
+F_STOK_RENDAH = 1 << 1     # 0010 (otomatis)
+F_DISKON = 1 << 2          # 0100 (manual)
+F_PECAH_BELAH = 1 << 3     # 1000 (manual)
+
+# Indeks kolom matriks data
+K_KODE, K_STOK, K_HARGA, K_FLAG = 0, 1, 2, 3
+
+DISKON = Decimal("0.10")   # 10%
+
+# Label untuk simulasi goto
+L_MENU, L_PILIH, L_PROSES, L_KONFIRMASI, L_KELUAR = range(5)
+
+
+# ===================== CHAR ARRAY =====================
+def buat_char_array(teks):
+    """Salin teks ke buffer berukuran tetap yang diakhiri '\\0'."""
+    buffer = bytearray(PANJANG_NAMA)               # semua elemen bernilai 0
+    batas = min(len(teks), PANJANG_NAMA - 1)       # cegah buffer overflow
+    for i in range(batas):
+        buffer[i] = ord(teks[i])                   # casting char -> int
+    return buffer
+
+
+def panjang_char(buffer):
+    """Seperti strlen() di C."""
+    n = 0
+    while n < len(buffer) and buffer[n] != 0:
+        n += 1
+    return n
+
+
+def char_ke_string(buffer):
+    return buffer[:panjang_char(buffer)].decode("ascii")
+
+
+def kapital_char(buffer):
+    """Ubah huruf pertama tiap kata menjadi kapital (in-place, via ASCII)."""
+    awal_kata = True
+    for i in range(panjang_char(buffer)):
+        if awal_kata and ord("a") <= buffer[i] <= ord("z"):
+            buffer[i] &= ~0x20                     # matikan bit ke-5
+        awal_kata = buffer[i] == ord(" ")
+
+
+def kecil(kode_ascii):
+    if ord("A") <= kode_ascii <= ord("Z"):
+        return kode_ascii | 0x20                   # nyalakan bit ke-5
+    return kode_ascii
+
+
+def bandingkan_char(a, b):
+    """Seperti stricmp(): hasil -1, 0, atau 1."""
+    i = 0
+    while i < PANJANG_NAMA:
+        x, y = kecil(a[i]), kecil(b[i])
+        if x != y:
+            return -1 if x < y else 1
+        if x == 0:
+            break
+        i += 1
+    return 0
+
+
+def mengandung_char(teks, pola):
+    """Pencarian substring manual dengan perulangan bersarang."""
+    n, m = panjang_char(teks), panjang_char(pola)
+    for awal in range(n - m + 1):
+        j = 0
+        while j < m and kecil(teks[awal + j]) == kecil(pola[j]):
+            j += 1
+        if j == m:
+            return True
+    return False
+
+
+# ===================== INPUT =====================
+def input_bilangan(pesan, minimum, maksimum):
+    """Validasi bilangan bulat beserta batas kapasitasnya."""
+    while True:
+        teks = input(pesan).strip()
+        try:
+            nilai = int(teks)                      # casting eksplisit str -> int
+        except ValueError:
+            print("  ! Masukkan bilangan bulat.")
+            continue
+        if minimum <= nilai <= maksimum:
+            return nilai
+        print(f"  ! Di luar batas ({minimum:,} s.d. {maksimum:,}).")
+
+
+def input_nama(pesan):
+    while True:
+        teks = " ".join(input(pesan).split())      # rapikan spasi berlebih
+        if not teks:
+            print("  ! Teks tidak boleh kosong.")
+        elif len(teks) > PANJANG_NAMA - 1:
+            print(f"  ! Maksimal {PANJANG_NAMA - 1} karakter.")
+        elif not all(32 <= ord(c) <= 126 for c in teks):
+            print("  ! Gunakan karakter ASCII saja.")
+        else:
+            return buat_char_array(teks)
+
+
+def input_ya_tidak(pesan):
+    # Simulasi DO-WHILE: badan dijalankan dulu, syarat dicek di akhir
+    while True:
+        jawab = input(pesan + " (y/t): ").strip().lower()
+        if not (jawab not in ("y", "t")):          # while (jawaban tidak valid)
+            break
+        print("  ! Ketik y atau t.")
+    return jawab == "y"
+
+
+# ===================== DATA & FLAG =====================
+def perbarui_flag(baris):
+    """Parameter 'baris' merujuk objek asli, sehingga perubahannya permanen."""
+    flag = baris[K_FLAG]
+    flag &= ~(F_TERSEDIA | F_STOK_RENDAH)          # bersihkan bit otomatis
+    if baris[K_STOK] > 0:
+        flag |= F_TERSEDIA
+    if 0 < baris[K_STOK] <= BATAS_STOK_RENDAH:
+        flag |= F_STOK_RENDAH
+    baris[K_FLAG] = flag
+
+
+def teks_flag(flag):
+    """T=Tersedia, R=Stok Rendah, D=Diskon, P=Pecah Belah."""
+    hasil = ""
+    for posisi, huruf in enumerate("TRDP"):
+        hasil += huruf if flag & (1 << posisi) else "-"
+    return hasil
+
+
+def tambah_data(nama_list, data, jual, kode, nama, stok, harga,
+                flag=0, riwayat=None):
+    """Tambah satu barang ke tiga array paralel. Return True jika berhasil."""
+    if len(data) >= MAKS_BARANG or cari_kode(data, kode) != -1:
+        return False
+    kapital_char(nama)
+    baris = array("l", [kode, stok, harga, flag])  # baris matriks bertipe integer
+    perbarui_flag(baris)
+    nama_list.append(nama)                         # array 1D berisi char array
+    data.append(baris)                             # matriks 2D data barang
+    jual.append(array("l", riwayat or [0] * MINGGU))  # matriks 2D penjualan
+    return True
+
+
+def data_awal():
+    nama_list, data, jual = [], [], []
+    contoh = (
+        (105, "beras 5 kg", 40, 78000, 0, [12, 15, 9, 14]),
+        (101, "gelas kaca", 4, 12500, F_PECAH_BELAH, [3, 2, 5, 1]),
+        (110, "minyak goreng 1 l", 25, 19500, F_DISKON, [20, 18, 22, 25]),
+        (103, "gula pasir 1 kg", 0, 17500, 0, [8, 10, 7, 5]),
+        (108, "piring keramik", 18, 22000, F_PECAH_BELAH, [4, 6, 3, 2]),
+    )
+    for kode, nama, stok, harga, flag, riwayat in contoh:
+        tambah_data(nama_list, data, jual, kode, buat_char_array(nama),
+                    stok, harga, flag, riwayat)
+    return nama_list, data, jual
+
+
+def harga_jual(baris):
+    """Harga setelah diskon. Decimal mencegah galat pembulatan uang."""
+    harga = Decimal(baris[K_HARGA])
+    if baris[K_FLAG] & F_DISKON:
+        harga *= Decimal(1) - DISKON
+    return int(harga.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+# ===================== TAMPILAN =====================
+def judul(teks):
+    print("\n" + "=" * 72)
+    print(f"{teks:^72}")
+    print("=" * 72)
+
+
+def tampil_tabel(nama_list, data, indeks=None):
+    if indeks is None:
+        indeks = range(len(data))
+    print(f"{'No':>2} | {'Kode':^4} | {'Nama Barang':<20} | {'Stok':>6} | "
+          f"{'Harga (Rp)':>13} | {'Flag':^4}")
+    print("-" * 72)
+    for nomor, i in enumerate(indeks, start=1):
+        b = data[i]
+        print(f"{nomor:>2} | {b[K_KODE]:^4} | {char_ke_string(nama_list[i]):<20} | "
+              f"{b[K_STOK]:>6,} | {b[K_HARGA]:>13,} | {teks_flag(b[K_FLAG])}")
+    if len(indeks) == 0:
+        print(f"{'(tidak ada data)':^72}")
+    print("-" * 72)
+    print("Flag: T=Tersedia  R=Stok Rendah  D=Diskon 10%  P=Pecah Belah")
+
+
+# ===================== PENCARIAN =====================
+def cari_kode(data, kode):
+    """LINEAR SEARCH. Return indeks, atau -1 jika tidak ditemukan."""
+    for i in range(len(data)):
+        if data[i][K_KODE] == kode:
+            return i
+    return -1
+
+
+def cari_nama(nama_list, pola):
+    """LINEAR SEARCH sebagian nama. Return daftar indeks yang cocok."""
+    hasil = []
+    for i in range(len(nama_list)):
+        if mengandung_char(nama_list[i], pola):
+            hasil.append(i)
+    return hasil
+
+
+# ===================== PENGURUTAN =====================
+def tukar(nama_list, data, jual, i, j):
+    """Tukar ketiga array sekaligus agar data tetap sinkron."""
+    for larik in (nama_list, data, jual):
+        larik[i], larik[j] = larik[j], larik[i]
+
+
+def bubble_sort(nama_list, data, jual, kolom):
+    """BUBBLE SORT menaik berdasarkan kolom angka. Return jumlah pertukaran."""
+    n, jumlah_tukar = len(data), 0
+    for putaran in range(n - 1):
+        ada_tukar = False
+        for j in range(n - 1 - putaran):
+            if data[j][kolom] > data[j + 1][kolom]:
+                tukar(nama_list, data, jual, j, j + 1)
+                jumlah_tukar += 1
+                ada_tukar = True
+        if not ada_tukar:                          # sudah terurut
+            break
+    return jumlah_tukar
+
+
+def selection_sort(nama_list, data, jual):
+    """SELECTION SORT nama A-Z. Return jumlah pertukaran."""
+    n, jumlah_tukar = len(data), 0
+    for i in range(n - 1):
+        terkecil = i
+        for j in range(i + 1, n):
+            if bandingkan_char(nama_list[j], nama_list[terkecil]) < 0:
+                terkecil = j
+        if terkecil != i:
+            tukar(nama_list, data, jual, i, terkecil)
+            jumlah_tukar += 1
+    return jumlah_tukar
+
+
+# ===================== REKURSI =====================
+def nilai_persediaan(data, n, jejak=False, kedalaman=0):
+    """
+    Total (stok x harga normal) untuk n barang pertama.
+    BASE CASE : n == 0 -> 0
+    REKURSIF  : nilai barang ke-n + nilai_persediaan(n - 1)
+    """
+    indent = "  " * kedalaman
+    if jejak:
+        print(f"{indent}-> PUSH nilai_persediaan(n={n})")
+    if n == 0:
+        if jejak:
+            print(f"{indent}<- POP  base case, return 0")
+        return 0
+    sub_total = nilai_persediaan(data, n - 1, jejak, kedalaman + 1)
+    nilai = data[n - 1][K_STOK] * data[n - 1][K_HARGA]
+    total = sub_total + nilai
+    if jejak:
+        print(f"{indent}<- POP  n={n}: {sub_total:,} + {nilai:,} = {total:,}")
+    return total
+
+
+# ===================== FITUR MENU =====================
+def menu_tambah(nama_list, data, jual):
+    if len(data) >= MAKS_BARANG:
+        print("  ! Kapasitas gudang penuh.")
+        return
+    kode = input_bilangan("Kode (100-999): ", KODE_MIN, KODE_MAKS)
+    if cari_kode(data, kode) != -1:
+        print("  ! Kode sudah digunakan.")
+        return
+    nama = input_nama("Nama barang   : ")
+    stok = input_bilangan("Stok          : ", 0, UINT16_MAKS)
+    harga = input_bilangan("Harga (Rp)    : ", 1, INT32_MAKS)
+    flag = 0
+    if input_ya_tidak("Barang pecah belah?"):
+        flag |= F_PECAH_BELAH
+    tambah_data(nama_list, data, jual, kode, nama, stok, harga, flag)
+    print("  Barang berhasil ditambahkan.")
+
+
+def pilih_barang(data):
+    kode = input_bilangan("Kode barang: ", KODE_MIN, KODE_MAKS)
+    posisi = cari_kode(data, kode)
+    if posisi == -1:
+        print("  ! Barang tidak ditemukan.")
+    return posisi
+
+
+def menu_transaksi(nama_list, data, jual):
+    i = pilih_barang(data)
+    if i == -1:
+        return
+    baris = data[i]
+    print(f"{char_ke_string(nama_list[i])} | stok: {baris[K_STOK]:,}")
+    print("1. Penjualan   2. Restok   0. Batal")
+    jenis = input_bilangan("Pilihan: ", 0, 2)
+    if jenis == 1:
+        if baris[K_STOK] == 0:
+            print("  ! Stok habis.")
+            return
+        qty = input_bilangan("Jumlah terjual: ", 1, baris[K_STOK])
+        minggu = input_bilangan("Minggu ke- (1-4): ", 1, MINGGU) - 1
+        if qty > UINT16_MAKS - jual[i][minggu]:    # cek SEBELUM menjumlah
+            print("  ! Ditolak: total penjualan melebihi batas uint16.")
+            return
+        harga = harga_jual(baris)
+        baris[K_STOK] -= qty
+        jual[i][minggu] += qty
+        print(f"  Total bayar: {qty} x Rp{harga:,} = Rp{qty * harga:,}")
+    elif jenis == 2:
+        sisa = UINT16_MAKS - baris[K_STOK]
+        if sisa == 0:
+            print("  ! Stok sudah mencapai batas uint16.")
+            return
+        baris[K_STOK] += input_bilangan("Jumlah restok: ", 1, sisa)
+        print("  Restok berhasil.")
+    perbarui_flag(baris)
+
+
+def menu_cari(nama_list, data):
+    print("1. Berdasarkan kode   2. Berdasarkan nama")
+    if input_bilangan("Pilihan: ", 1, 2) == 1:
+        posisi = pilih_barang(data)
+        if posisi != -1:
+            tampil_tabel(nama_list, data, [posisi])
+    else:
+        pola = input_nama("Kata kunci: ")
+        tampil_tabel(nama_list, data, cari_nama(nama_list, pola))
+
+
+def menu_urut(nama_list, data, jual):
+    print("1. Stok menaik  (Bubble Sort)")
+    print("2. Harga menaik (Bubble Sort)")
+    print("3. Nama A-Z     (Selection Sort)")
+    pilihan = input_bilangan("Pilihan: ", 1, 3)
+    if pilihan == 3:
+        jumlah = selection_sort(nama_list, data, jual)
+    else:
+        kolom = K_STOK if pilihan == 1 else K_HARGA
+        jumlah = bubble_sort(nama_list, data, jual, kolom)
+    print(f"  Selesai dengan {jumlah} pertukaran.")
+    tampil_tabel(nama_list, data)
+
+
+def menu_flag(nama_list, data):
+    i = pilih_barang(data)
+    if i == -1:
+        return
+    print("1. Ubah status Diskon   2. Ubah status Pecah Belah")
+    pilihan = input_bilangan("Pilihan: ", 1, 2)
+    bit = F_DISKON if pilihan == 1 else F_PECAH_BELAH
+    lama = data[i][K_FLAG]
+    data[i][K_FLAG] ^= bit                         # XOR membalik satu bit
+    print(f"  {char_ke_string(nama_list[i])}")
+    print(f"  {lama:04b} XOR {bit:04b} = {data[i][K_FLAG]:04b}")
+    print(f"  Harga jual sekarang: Rp{harga_jual(data[i]):,}")
+
+
+def laporan_penjualan(nama_list, jual):
+    judul("MATRIKS PENJUALAN MINGGUAN (unit)")
+    print(f"{'Nama Barang':<20}" +
+          "".join(f"{'M' + str(m + 1):>7}" for m in range(MINGGU)) +
+          f"{'Total':>8}{'Rata2':>9}")
+    print("-" * 65)
+    total_kolom = [0] * MINGGU
+    for i in range(len(jual)):                     # NESTED LOOP: baris
+        total = 0
+        print(f"{char_ke_string(nama_list[i]):<20}", end="")
+        for m in range(MINGGU):                    # NESTED LOOP: kolom
+            total += jual[i][m]
+            total_kolom[m] += jual[i][m]
+            print(f"{jual[i][m]:>7,}", end="")
+        rata = total / MINGGU                      # "/" menghasilkan float
+        print(f"{total:>8,}{rata:>9.2f}")
+    print("-" * 65)
+    print(f"{'TOTAL':<20}" + "".join(f"{t:>7,}" for t in total_kolom) +
+          f"{sum(total_kolom):>8,}")
+
+
+def menu_rekursif(data):
+    judul("NILAI PERSEDIAAN (REKURSI & CALL STACK)")
+    total = nilai_persediaan(data, len(data), jejak=True)
+    print(f"\nTotal nilai persediaan (harga normal): Rp{total:,}")
+    status = "MASIH MUAT" if total <= INT32_MAKS else "TIDAK MUAT (overflow)"
+    print(f"Jika disimpan sebagai int32: {status}")
+
+
+# ===================== LABORATORIUM KONSEP =====================
+def demo_batas_tipe():
+    judul("BATAS KAPASITAS TIPE DATA")
+    print(f"{'Tipe':<8}{'Byte':>5}{'Minimum':>27}{'Maksimum':>27}")
+    for nama, tipe, bertanda in (("int8", ctypes.c_int8, True),
+                                 ("uint16", ctypes.c_uint16, False),
+                                 ("int32", ctypes.c_int32, True),
+                                 ("int64", ctypes.c_int64, True)):
+        byte = ctypes.sizeof(tipe)
+        bit = byte * 8
+        minimum = -(1 << (bit - 1)) if bertanda else 0
+        maksimum = (1 << (bit - bertanda)) - 1     # bool -> int (implisit)
+        print(f"{nama:<8}{byte:>5}{minimum:>27,}{maksimum:>27,}")
+    print("\nSimulasi overflow (ctypes memotong bit berlebih):")
+    print(f"  uint16: 65535 + 1      -> {ctypes.c_uint16(UINT16_MAKS + 1).value}")
+    print(f"  int32 : maksimum + 1   -> {ctypes.c_int32(INT32_MAKS + 1).value:,}")
+    print(f"  int Python (tak terbatas): {INT32_MAKS + 1:,}")
+    print(f"  float maksimum: {sys.float_info.max:.3e}")
+    try:
+        array("h", [40000])                        # 'h' = signed short
+    except OverflowError as galat:
+        print(f"  array('h', [40000])    -> OverflowError: {galat}")
+
+
+def demo_casting_presedensi():
+    judul("TYPE CASTING & OPERATOR PRECEDENCE")
+    a, b = 7, 2.5
+    print(f"Implisit : int {a} + float {b} = {a + b} ({type(a + b).__name__})")
+    print(f"Implisit : True + True = {True + True} ({type(True + True).__name__})")
+    print(f"Eksplisit: int(9.99) = {int(9.99)}  (dipotong, bukan dibulatkan)")
+    print(f"Eksplisit: int(-9.99) = {int(-9.99)}, floor = {math.floor(-9.99)}")
+    print(f"Eksplisit: float('3.5') = {float('3.5')}, str(10)+'1' = {str(10) + '1'}")
+    print("\nPresedensi:")
+    print(f"  2 + 3 * 4            = {2 + 3 * 4}")
+    print(f"  2 + 3 << 1           = {2 + 3 << 1}   (+ lebih dulu dari <<)")
+    print(f"  2 + (3 << 1)         = {2 + (3 << 1)}")
+    print(f"  -2 ** 2              = {-2 ** 2}   (** lebih dulu dari minus)")
+    print(f"  True or False and False = {True or False and False}")
+    print(f"  6 & 4 != 0           = {6 & 4 != 0}  (Python: & dulu; di C: != dulu)")
+    flag, stok = F_TERSEDIA | F_DISKON, 3
+    layak = bool(flag & F_DISKON) and stok * 2 > 5 and not flag & F_PECAH_BELAH
+    print(f"  Gabungan aritmetika+bitwise+logika (layak promo) = {layak}")
+
+
+def demo_float():
+    judul("PRESISI FLOATING-POINT")
+    x = 0.1 + 0.2
+    print(f"0.1 + 0.2              = {x:.17f}")
+    print(f"x == 0.3               : {x == 0.3}")
+    print(f"math.isclose(x, 0.3)   : {math.isclose(x, 0.3, rel_tol=1e-9)}")
+    print(f"sum([0.1] * 10)        = {sum([0.1] * 10)!r}  (tergantung versi Python)")
+    print(f"math.fsum([0.1] * 10)  = {math.fsum([0.1] * 10)!r}")
+    print(f"Decimal('0.1') + Decimal('0.2') = {Decimal('0.1') + Decimal('0.2')}")
+
+
+def ubah_parameter(angka, daftar):
+    """angka, daftar = parameter FORMAL; variabel lokal hidup di stack frame."""
+    print(f"  [dalam] id awal     angka={id(angka)}, daftar={id(daftar)}")
+    angka += 1                 # int immutable: nama lokal menunjuk objek baru
+    daftar.append(angka)       # list mutable: objek asli ikut berubah
+    print(f"  [dalam] id sesudah  angka={id(angka)}, daftar={id(daftar)}")
+    print(f"  [dalam] variabel lokal: {sorted(locals())}")
+    return angka
+
+
+def demo_memori():
+    judul("VARIABEL DINAMIS, MEMORI & PARAMETER")
+    v = 10
+    for baru in (10.5, "sepuluh", [10], True):     # tipe berubah saat runtime
+        print(f"v = {v!r:<10} tipe={type(v).__name__:<6} "
+              f"ukuran={sys.getsizeof(v)} byte")
+        v = baru
+    print(f"v = {v!r:<10} tipe={type(v).__name__:<6} ukuran={sys.getsizeof(v)} byte")
+    nilai, riwayat = 100, [100]
+    print(f"\n[luar] id          nilai={id(nilai)}, riwayat={id(riwayat)}")
+    hasil = ubah_parameter(nilai, riwayat)         # parameter AKTUAL
+    print(f"[luar] nilai={nilai}, hasil return={hasil}, riwayat={riwayat}")
+    print("Frame fungsi dilepas setelah return; objek yang masih dirujuk tetap ada.")
+
+
+def menu_lab():
+    daftar_demo = (demo_batas_tipe, demo_casting_presedensi,
+                   demo_float, demo_memori)
+    while True:
+        print("\n1. Batas tipe   2. Casting & presedensi")
+        print("3. Floating     4. Variabel & memori      0. Kembali")
+        pilihan = input_bilangan("Pilihan: ", 0, len(daftar_demo))
+        if pilihan == 0:
+            break
+        daftar_demo[pilihan - 1]()
+
+
+# ===================== PROGRAM UTAMA =====================
+def tampil_menu(jumlah):
+    judul(f"INVENTARIS TOKO  [{jumlah}/{MAKS_BARANG} barang]")
+    menu = ("Tampilkan data", "Tambah barang", "Transaksi jual/restok",
+            "Cari barang (Linear Search)", "Urutkan (Bubble/Selection Sort)",
+            "Kelola flag (bitwise)", "Laporan penjualan",
+            "Nilai persediaan (rekursif)", "Laboratorium konsep")
+    for nomor, teks in enumerate(menu, start=1):
+        print(f"  {nomor}. {teks}")
+    print("  0. Keluar")
+
+
+def main():
+    nama_list, data, jual = data_awal()
+    label, pilihan = L_MENU, -1
+
+    # Simulasi GOTO terkendali: "goto X" ditulis sebagai label = X.
+    # Hanya ada satu dispatcher dan satu jalur keluar (L_KELUAR).
+    while label != L_KELUAR:
+        if label == L_MENU:
+            tampil_menu(len(data))
+            label = L_PILIH                        # goto L_PILIH
+        elif label == L_PILIH:
+            pilihan = input_bilangan("Pilih menu: ", 0, 9)
+            label = L_KONFIRMASI if pilihan == 0 else L_PROSES
+        elif label == L_PROSES:
+            if pilihan == 1:
+                tampil_tabel(nama_list, data)
+            elif pilihan == 2:
+                menu_tambah(nama_list, data, jual)
+            elif pilihan == 3:
+                menu_transaksi(nama_list, data, jual)
+            elif pilihan == 4:
+                menu_cari(nama_list, data)
+            elif pilihan == 5:
+                menu_urut(nama_list, data, jual)
+            elif pilihan == 6:
+                menu_flag(nama_list, data)
+            elif pilihan == 7:
+                laporan_penjualan(nama_list, jual)
+            elif pilihan == 8:
+                menu_rekursif(data)
+            else:
+                menu_lab()
+            input("\nTekan Enter untuk kembali ke menu...")
+            label = L_MENU                         # goto L_MENU
+        elif label == L_KONFIRMASI:
+            label = L_KELUAR if input_ya_tidak("Yakin keluar?") else L_MENU
+    print("Terima kasih. Program selesai.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        print("\nProgram dihentikan oleh pengguna.")
